@@ -1,0 +1,19 @@
+{
+  "title": "Order-180 Weighing Matrices W(180, w): 42 Non-Elementary (34 Strictly Doubling-Immune) Witnesses and Independent C++20 Verification",
+  "upload_type": "dataset",
+  "description": "Explicit Goethals-Seidel and matrix witnesses for 42 non-elementary (34 strictly doubling-immune and 8 conditional under Geramita-Seberry order-90 doubling) order-180 weighing matrices W(180, w), including 7 prime weights up to W(180, 163) and high weights W(180, 171) and W(180, 174), with exact C++20 orthogonality and reconstruction verifiers.",
+  "creators": [
+    {
+      "name": "Lyle, Wayde",
+      "affiliation": "Independent (Isle of Man)"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "weighing matrices",
+    "Goethals-Seidel array",
+    "combinatorial designs",
+    "orthogonal designs",
+    "order 180"
+  ]
+}

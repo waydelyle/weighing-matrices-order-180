@@ -1,0 +1,14 @@
+# Compiled binaries and build artifacts
+verification/clean_verify
+solver/search
+*.o
+*.out
+
+# Python caches and local virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS metadata
+.DS_Store
