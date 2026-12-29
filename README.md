@@ -1,5 +1,8 @@
 # Order-180 Weighing Matrices W(180, w)
 
+> **Update & Erratum:** All 181 weights `w in [0..180]` at order 180 are now completely closed and formally verified in Lean 4 at [waydelyle/weighing-matrix-180-lean4](https://github.com/waydelyle/weighing-matrix-180-lean4).
+> **Retroactive classification note:** Weights `w = 165` and `w = 171` in this archive also follow classically from Wallis (1970) odd-order good matrices plugged into Baumert-Hall orthogonal designs via `W(4tm, t(4m - 1))` at `(t, m) = (15, 3)` and `(9, 5)`.
+
 Explicit Goethals-Seidel generators (`.seq`), full `180 x 180` ternary matrix witnesses (`.mat`), and independent exact C++20 verification for **42 non-elementary** order-180 weighing matrices `W(180, w)` (**34 strictly doubling-immune** and **8 conditional under order-90 Geramita-Seberry `2k + 2` doubling**), closing open gaps in Perreault's December 2026 frontier table (Table 3).
 
 Together with prior classical constructions, Perreault's Goethals-Seidel witnesses, `nakanoh`'s Lean certificates, elementary products, and held doubling cases, **175 of 181** weights `w in [0..180]` at order 180 are closed, while **6 top weights** (`167, 168, 173, 175, 176, 177`) remain open.
