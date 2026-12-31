@@ -1,5 +1,22 @@
 """Generate publication-grade multi-panel diagnostic figure for order-180 weighing matrices."""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import io
+import os
 from pathlib import Path
+import subprocess
+import tempfile
+
+_REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT_DEFAULT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT_DEFAULT))
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -9,54 +26,121 @@ from matplotlib.patches import FancyBboxPatch, Rectangle
 import numpy as np
 from PIL import Image
 
+from verification.release_guard import (
+    CANONICAL_FIGURE_REL,
+    CANONICAL_FIGURE_SHA256,
+    MAX_FIGURE_BYTES,
+    bind_output_target,
+    close_bound_target,
+    decode_strict_utf8_lf,
+    publish_bytes_atomic,
+    python_subprocess_flags,
+    read_regular_bytes,
+    read_repo_bytes,
+    require,
+    resolve_safe_path,
+    run_guard_selftest,
+    split_strict_lines,
+    validate_png_bytes,
+    verify_release_metadata_and_integrity,
+    verify_repo_inventory,
+)
 
-def load_mat(path: Path) -> np.ndarray:
-    decode = {"-": -1, "0": 0, "+": 1}
-    rows = path.read_text().splitlines()
-    return np.array([[decode[c] for c in r] for r in rows], dtype=np.int64)
+W180_163_MAT_REL = "witnesses/strictly_immune/W180_163.mat"
 
-
-def main():
-    root = Path(__file__).resolve().parent.parent
-    mat_163 = load_mat(root / "witnesses/strictly_immune/W180_163.mat")
-    assert mat_163.shape == (180, 180)
-    assert np.array_equal(mat_163 @ mat_163.T, np.eye(180, dtype=np.int64) * 163)
-
-    # Exact partition of all 181 weights w in [0..180]
-    perreault_gs = {100, 101, 104, 122, 125, 136, 144, 169}
-    nakanoh = {
+PERREAULT_GS: frozenset[int] = frozenset({100, 101, 104, 122, 125, 136, 144, 169})
+NAKANOH: frozenset[int] = frozenset(
+    {
         91, 94, 98, 106, 107, 110, 113, 115, 121, 126,
         130, 131, 137, 146, 149, 154, 157, 162, 170,
     }
-    elem_prod = {99, 108, 116, 117, 128}
-    elem_92 = {92}
-    held_2k = {148, 160, 164}
-    cond_2k2 = {102, 118, 124, 132, 138, 150, 166, 172}
-    strictly_immune = {
+)
+ELEM_PROD: frozenset[int] = frozenset({99, 108, 116, 117, 128})
+ELEM_92: frozenset[int] = frozenset({92})
+HELD_2K: frozenset[int] = frozenset({148, 160, 164})
+COND_2K2: frozenset[int] = frozenset({102, 118, 124, 132, 138, 150, 166, 172})
+STRICTLY_IMMUNE: frozenset[int] = frozenset(
+    {
         93, 95, 96, 97, 103, 105, 109, 111, 112, 114, 119, 120, 123, 127, 129,
         133, 134, 139, 140, 141, 142, 143, 147, 151, 152, 155, 156, 158, 159,
         161, 163, 165, 171, 174,
     }
-    still_open = {167, 168, 173, 175, 176, 177}
-    primes = {97, 103, 109, 127, 139, 151, 163}
+)
+STILL_OPEN: frozenset[int] = frozenset({167, 168, 173, 175, 176, 177})
+PRIMES: frozenset[int] = frozenset({97, 103, 109, 127, 139, 151, 163})
 
-    all_w = set(range(181))
-    classical = all_w - (
-        perreault_gs | nakanoh | elem_prod | elem_92 | held_2k | cond_2k2 | strictly_immune | still_open
+
+def load_mat_from_bytes(raw: bytes, label: str) -> np.ndarray:
+    """Decode a 180x180 ternary .mat file strictly from raw UTF-8 LF bytes."""
+    decode = {"-": -1, "0": 0, "+": 1}
+    text = decode_strict_utf8_lf(raw, label, allow_crlf=False, require_trailing_lf=True)
+    rows = split_strict_lines(text)
+    require(len(rows) == 180, f"{label}: expected 180 rows, got {len(rows)}")
+    matrix_rows: list[list[int]] = []
+    for row_idx, row in enumerate(rows):
+        require(len(row) == 180, f"{label}: row {row_idx} length must be 180, got {len(row)}")
+        vals: list[int] = []
+        for col_idx, ch in enumerate(row):
+            if ch not in decode:
+                raise ValueError(f"{label}: invalid matrix char {ch!r} at ({row_idx}, {col_idx})")
+            vals.append(decode[ch])
+        matrix_rows.append(vals)
+    return np.array(matrix_rows, dtype=np.int64)
+
+
+def verify_mat_163(mat_163: np.ndarray) -> None:
+    """Verify exact shape, alphabet, and two-sided orthogonality of W(180, 163)."""
+    require(mat_163.shape == (180, 180), "W(180, 163) shape must be (180, 180)")
+    require(mat_163.dtype == np.int64, "W(180, 163) dtype must be int64")
+    target = np.eye(180, dtype=np.int64) * 163
+    require(bool(np.array_equal(mat_163 @ mat_163.T, target)), "W(180, 163) W*W^T != 163*I")
+    require(bool(np.array_equal(mat_163.T @ mat_163, target)), "W(180, 163) W^T*W != 163*I")
+
+
+def verify_weight_partition(catalog_sets: dict[str, set[int]] | None = None) -> frozenset[int]:
+    """Verify exact disjoint partition of all 181 weights w in [0..180]."""
+    all_w = frozenset(range(181))
+    non_classical_groups = (
+        PERREAULT_GS,
+        NAKANOH,
+        ELEM_PROD,
+        ELEM_92,
+        HELD_2K,
+        COND_2K2,
+        STRICTLY_IMMUNE,
+        STILL_OPEN,
     )
-    assert len(classical) == 97
-    assert (
-        len(classical)
-        + len(perreault_gs)
-        + len(nakanoh)
-        + len(elem_prod)
-        + len(elem_92)
-        + len(held_2k)
-        + len(cond_2k2)
-        + len(strictly_immune)
-        + len(still_open)
-        == 181
-    )
+    union_non_classical: set[int] = set()
+    for group in non_classical_groups:
+        require(group.issubset(all_w), "weight group contains value outside [0..180]")
+        require(union_non_classical.isdisjoint(group), "overlapping weight classification groups")
+        union_non_classical.update(group)
+
+    classical = all_w - union_non_classical
+    require(len(classical) == 97, f"expected 97 classical weights, got {len(classical)}")
+    require(len(classical) + len(union_non_classical) == 181, "weight partition must total 181")
+    require(PRIMES.issubset(STRICTLY_IMMUNE), "prime weight set must be subset of strictly_immune")
+
+    if catalog_sets is not None:
+        require(
+            catalog_sets["strictly_doubling_immune"] == set(STRICTLY_IMMUNE),
+            "catalog strictly_doubling_immune weights mismatch figure partition",
+        )
+        require(
+            catalog_sets["conditional_order90_2k_plus_2"] == set(COND_2K2),
+            "catalog conditional weights mismatch figure partition",
+        )
+        require(
+            catalog_sets["elementary_reclassified"] == set(ELEM_92),
+            "catalog elementary_reclassified weights mismatch figure partition",
+        )
+    return classical
+
+
+def render_diagnostic_png(mat_163: np.ndarray) -> bytes:
+    """Render figures/diagnostic.png in memory and return quantized PNG bytes."""
+    verify_mat_163(mat_163)
+    verify_weight_partition()
 
     ink = "#142438"
     sub = "#4a5f74"
@@ -114,26 +198,26 @@ def main():
     ax_a.set_ylim(-0.3, 6.9)
     ax_a.axis("off")
 
-    # 6 rows x 31 columns covers 0..180 cleanly (Row 0: 0..30, ..., Row 5: 150..180)
     def cat_color(w: int) -> str:
-        if w in strictly_immune:
+        if w in STRICTLY_IMMUNE:
             return c_immune
-        if w in cond_2k2:
+        if w in COND_2K2:
             return c_cond
-        if w in held_2k:
+        if w in HELD_2K:
             return c_held
-        if w in elem_92:
+        if w in ELEM_92:
             return c_elem92
-        if w in elem_prod:
+        if w in ELEM_PROD:
             return c_elem
-        if w in nakanoh:
+        if w in NAKANOH:
             return c_nakanoh
-        if w in perreault_gs:
+        if w in PERREAULT_GS:
             return c_perreault
-        if w in still_open:
+        if w in STILL_OPEN:
             return c_open
         return c_classical
 
+    dark_cats = STRICTLY_IMMUNE | COND_2K2 | NAKANOH | PERREAULT_GS | ELEM_92 | STILL_OPEN
     for w in range(181):
         row = w // 30
         col = w % 30
@@ -142,11 +226,11 @@ def main():
             col = 30
         y = 5.6 - row * 1.05
         fc = cat_color(w)
-        edge = ink if w in primes else "white"
-        lw = 1.4 if w in primes else 0.7
+        edge = ink if w in PRIMES else "white"
+        lw = 1.4 if w in PRIMES else 0.7
         ax_a.add_patch(Rectangle((col - 0.44, y), 0.88, 0.82, fc=fc, ec=edge, lw=lw))
-        txt_color = "white" if w in (strictly_immune | cond_2k2 | nakanoh | perreault_gs | elem_92 | still_open) else ink
-        weight_txt = "bold" if (w in primes or w in {171, 174} or w in still_open) else "normal"
+        txt_color = "white" if w in dark_cats else ink
+        weight_txt = "bold" if (w in PRIMES or w in {171, 174} or w in STILL_OPEN) else "normal"
         ax_a.text(col, y + 0.41, str(w), ha="center", va="center", fontsize=6.4, color=txt_color, fontweight=weight_txt)
 
     # Legend for Panel A (two compact rows)
@@ -257,21 +341,170 @@ def main():
             y_cur -= 0.050
         y_cur -= 0.030
 
-    out_path = root / "figures/diagnostic.png"
-    tmp_path = root / "figures/_diagnostic_raw.png"
-    fig.savefig(tmp_path, dpi=180, facecolor="white")
+    raw_buf = io.BytesIO()
+    fig.savefig(raw_buf, format="png", dpi=180, facecolor="white")
     plt.close(fig)
 
-    # Convert to clean indexed 8-bit PNG (256 colors) to keep crispness while staying well <= 150 KB
-    img = Image.open(tmp_path).convert("RGB")
-    quant = img.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    quant.save(out_path, format="PNG", optimize=True)
-    tmp_path.unlink()
+    raw_buf.seek(0)
+    with Image.open(raw_buf) as raw_img:
+        rgb_img = raw_img.convert("RGB")
+        quant = rgb_img.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        out_buf = io.BytesIO()
+        quant.save(out_buf, format="PNG", optimize=True)
+    png_bytes = out_buf.getvalue()
+    validate_png_bytes(png_bytes, max_bytes=MAX_FIGURE_BYTES)
+    return png_bytes
 
-    size_bytes = out_path.stat().st_size
+
+def run_preflight(
+    repo_root: Path,
+    *,
+    allow_missing_canonical_figure: bool,
+) -> tuple[np.ndarray, dict[str, bytes]]:
+    """Run semantic verification first, then release metadata and digest checks."""
+    allow_missing = frozenset({CANONICAL_FIGURE_REL}) if allow_missing_canonical_figure else frozenset()
+    bytes_cache: dict[str, bytes] = {}
+    verify_repo_inventory(repo_root, allow_missing_rels=allow_missing)
+
+    # Mathematical and semantic checks FIRST using single-read bytes_cache
+    mat_raw = read_repo_bytes(repo_root, W180_163_MAT_REL, bytes_cache, max_bytes=1024 * 1024)
+    mat_163 = load_mat_from_bytes(mat_raw, W180_163_MAT_REL)
+    verify_mat_163(mat_163)
+    verify_weight_partition()
+
+    # Metadata, shipped PNG, SHA256SUMS, and pinned immutable release digests
+    catalog_sets = verify_release_metadata_and_integrity(
+        repo_root,
+        bytes_cache,
+        allow_missing_rels=allow_missing,
+        check_figure_png=True,
+    )
+    verify_weight_partition(catalog_sets)
+    return mat_163, bytes_cache
+
+
+def run_selftest(repo_root: Path) -> None:
+    """Run isolated self-tests covering guard, rendering, PNG checks, and output safety."""
+    run_guard_selftest(repo_root)
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        out_dir = td_path / "external_out"
+        cmd = [
+            sys.executable,
+            *python_subprocess_flags(),
+            str(repo_root / "figures" / "make_diagnostic.py"),
+            "--repo",
+            str(repo_root),
+            "--output-dir",
+            str(out_dir),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        require(res.returncode == 0, f"external render subprocess failed: {res.stderr.strip()}")
+        produced = out_dir / "diagnostic.png"
+        png_bytes = read_regular_bytes(produced, max_bytes=MAX_FIGURE_BYTES)
+        validate_png_bytes(png_bytes, max_bytes=MAX_FIGURE_BYTES)
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        require(digest == CANONICAL_FIGURE_SHA256, f"rendered PNG SHA-256 mismatch: {digest}")
+
+        # Negative output target: existing regular sentinel file must stay untouched
+        sentinel = td_path / "sentinel.txt"
+        sentinel.write_bytes(b"KEEP\n")
+        for bad_flag, bad_target in (
+            ("--output-dir", str(sentinel)),
+            ("-o", str(sentinel)),
+            ("--output-dir", str(td_path / ".git")),
+            ("--output-dir", str(td_path / ".GIT" / "sub")),
+            ("-o", str(repo_root / "README.md")),
+            ("-o", str(repo_root / "figures" / "other.png")),
+        ):
+            bad_cmd = [
+                sys.executable,
+                *python_subprocess_flags(),
+                str(repo_root / "figures" / "make_diagnostic.py"),
+                "--repo",
+                str(repo_root),
+                bad_flag,
+                bad_target,
+            ]
+            bad_res = subprocess.run(bad_cmd, capture_output=True, text=True, check=False)
+            require(bad_res.returncode != 0, f"expected failure for {bad_flag} {bad_target!r}")
+        require(sentinel.read_bytes() == b"KEEP\n", "sentinel file was modified on rejected input")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate or verify figures/diagnostic.png for order-180 weighing matrices."
+    )
+    parser.add_argument("--repo", default=None, help="Repository root path (default: parent of figures/).")
+    parser.add_argument("--check-only", action="store_true", help="Verify witness math, metadata, and PNG without writing.")
+    parser.add_argument("--selftest", action="store_true", help="Run isolated self-test suite without modifying the repo.")
+    parser.add_argument("--output-dir", default=None, help="Output directory for diagnostic.png.")
+    parser.add_argument("-o", "--output", default=None, help="Output directory or .png file path.")
+    args = parser.parse_args(argv)
+
+    mode_count = sum(
+        1 for flag in (args.check_only, args.selftest, args.output_dir is not None, args.output is not None) if flag
+    )
+    require(mode_count <= 1, "choose at most one of --check-only, --selftest, --output-dir, or -o/--output")
+
+    if args.repo is not None:
+        repo_root = resolve_safe_path(args.repo, allow_missing_tail=False, expect_dir=True).resolved
+    else:
+        repo_root = resolve_safe_path(str(_REPO_ROOT_DEFAULT), allow_missing_tail=False, expect_dir=True).resolved
+
+    if args.selftest:
+        run_selftest(repo_root)
+        print("SELFTEST PASS: make_diagnostic.py checks verified")
+        return 0
+
+    if args.check_only:
+        run_preflight(repo_root, allow_missing_canonical_figure=False)
+        print(f"CHECK PASS: {CANONICAL_FIGURE_REL} verified (SHA-256 {CANONICAL_FIGURE_SHA256})")
+        return 0
+
+    # Bind output directory descriptor BEFORE preflight and rendering
+    if args.output_dir is not None:
+        bound = bind_output_target(
+            args.output_dir,
+            repo_root,
+            mode="dir",
+            default_filename="diagnostic.png",
+            canonical_rel=CANONICAL_FIGURE_REL,
+        )
+    elif args.output is not None:
+        bound = bind_output_target(
+            args.output,
+            repo_root,
+            mode="file_or_dir",
+            default_filename="diagnostic.png",
+            canonical_rel=CANONICAL_FIGURE_REL,
+        )
+    else:
+        bound = bind_output_target(
+            str(repo_root / CANONICAL_FIGURE_REL),
+            repo_root,
+            mode="file",
+            default_filename="diagnostic.png",
+            canonical_rel=CANONICAL_FIGURE_REL,
+        )
+
+    try:
+        mat_163, _ = run_preflight(repo_root, allow_missing_canonical_figure=bound.is_canonical)
+        png_bytes = render_diagnostic_png(mat_163)
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        require(
+            digest == CANONICAL_FIGURE_SHA256,
+            f"rendered diagnostic.png SHA-256 mismatch: got {digest}, expected {CANONICAL_FIGURE_SHA256}",
+        )
+        out_path = publish_bytes_atomic(bound, png_bytes)
+    finally:
+        close_bound_target(bound)
+
+    size_bytes = len(png_bytes)
     print(f"Wrote {out_path} ({size_bytes} bytes, {size_bytes / 1024:.1f} KB)")
-    assert size_bytes <= 150 * 1024, f"diagnostic.png too large: {size_bytes} bytes"
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
